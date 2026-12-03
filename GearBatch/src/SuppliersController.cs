@@ -1,19 +1,60 @@
-﻿using Microsoft.AspNetCore.Mvc;
+﻿using System.Collections.Concurrent;
+using Microsoft.AspNetCore.Mvc;
 
 namespace GearBatch.src
 {
+    public enum JobStatus
+    {
+        Accepted,
+        InProgress,
+        Succeeded,
+        Failed,
+    }
+
+    public sealed record ImportJob(
+        Guid JobId,
+        string SupplierId,
+        string IdempotencyKey,
+        JobStatus Status,
+        byte[] CsvBytes
+    );
+
     [Route("api/v1/suppliers")]
     [ApiController]
     public class SuppliersController : ControllerBase
     {
+        private static readonly Dictionary<string, HashSet<string>> authClients = new()
+        {
+            ["ClientA"] = new() { "SA1" },
+            ["ClientB"] = new() { "SA2" },
+        };
+        private readonly ConcurrentDictionary<Guid, ImportJob> _storedJobs;
+
+        public SuppliersController(ConcurrentDictionary<Guid, ImportJob> storedJobs)
+        {
+            _storedJobs = storedJobs;
+        }
+
         [HttpPost("{suppliersId}/imports")]
         [Consumes("multipart/form-data")]
         public async Task<ActionResult> CreateImport(
             [FromRoute] string suppliersId,
             [FromForm] IFormFile? file,
-            [FromHeader(Name = "Idempotency-Key")] string? idempotencyKey
+            [FromHeader(Name = "Idempotency-Key")] string? idempotencyKey,
+            [FromHeader(Name = "X-Client-Id")] string? clientId
         )
         {
+            if (
+                clientId == null
+                || !authClients.TryGetValue(clientId, out var suppliers)
+                || !suppliers.Contains(suppliersId)
+            )
+            {
+                return StatusCode(
+                    StatusCodes.Status403Forbidden,
+                    new { error = "Client does not have authorization" }
+                );
+            }
             if (
                 string.IsNullOrEmpty(idempotencyKey)
                 || idempotencyKey.Length > 64
@@ -69,7 +110,25 @@ namespace GearBatch.src
                 return BadRequest(new { error = "The uploaded CSV file must be 1 MB or smaller." });
             }
 
-            return StatusCode(StatusCodes.Status501NotImplemented);
+            Guid jobId = Guid.NewGuid();
+            using var stream = new MemoryStream();
+            await file.CopyToAsync(stream, HttpContext.RequestAborted);
+            byte[] csvBytes = stream.ToArray();
+
+            var job = new ImportJob(
+                jobId,
+                suppliersId,
+                idempotencyKey,
+                JobStatus.Accepted,
+                csvBytes
+            );
+
+            if (!_storedJobs.TryAdd(jobId, job))
+            {
+                return StatusCode(500, new { error = "Could not create the import job." });
+            }
+
+            return Accepted(new { jobId });
         }
     }
 }
