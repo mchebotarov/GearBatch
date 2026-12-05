@@ -29,6 +29,7 @@ namespace GearBatch.src
             ["ClientB"] = new() { "SA2" },
         };
         private readonly ConcurrentDictionary<Guid, ImportJob> _storedJobs;
+        private static readonly object ImportCreationLock = new();
 
         public SuppliersController(ConcurrentDictionary<Guid, ImportJob> storedJobs)
         {
@@ -110,25 +111,48 @@ namespace GearBatch.src
                 return BadRequest(new { error = "The uploaded CSV file must be 1 MB or smaller." });
             }
 
-            Guid jobId = Guid.NewGuid();
             using var stream = new MemoryStream();
             await file.CopyToAsync(stream, HttpContext.RequestAborted);
             byte[] csvBytes = stream.ToArray();
 
-            var job = new ImportJob(
-                jobId,
-                suppliersId,
-                idempotencyKey,
-                JobStatus.Accepted,
-                csvBytes
-            );
-
-            if (!_storedJobs.TryAdd(jobId, job))
+            lock (ImportCreationLock)
             {
-                return StatusCode(500, new { error = "Could not create the import job." });
-            }
+                var existingJob = _storedJobs.Values.FirstOrDefault(job =>
+                    job.SupplierId == suppliersId && job.IdempotencyKey == idempotencyKey
+                );
 
-            return Accepted(new { jobId });
+                if (existingJob != null)
+                {
+                    if (existingJob.CsvBytes.SequenceEqual(csvBytes))
+                    {
+                        return Accepted(new { jobId = existingJob.JobId });
+                    }
+
+                    return Conflict(
+                        new
+                        {
+                            error = "This idempotency key was already used with different CSV contents.",
+                        }
+                    );
+                }
+
+                Guid jobId = Guid.NewGuid();
+
+                var job = new ImportJob(
+                    jobId,
+                    suppliersId,
+                    idempotencyKey,
+                    JobStatus.Accepted,
+                    csvBytes
+                );
+
+                if (!_storedJobs.TryAdd(jobId, job))
+                {
+                    return StatusCode(500, new { error = "Could not create the import job." });
+                }
+
+                return Accepted(new { jobId });
+            }
         }
     }
 }
