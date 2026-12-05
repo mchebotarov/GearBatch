@@ -15,10 +15,11 @@ public class UploadEndpointTests : IClassFixture<WebApplicationFactory<GearBatch
     {
         client = factory.CreateClient();
         client.DefaultRequestHeaders.Add("Idempotency-Key", "test-import-001");
+        client.DefaultRequestHeaders.Add("X-Client-Id", "ClientA");
     }
 
     [Theory]
-    [InlineData("test-import.csv", SampleCsv, HttpStatusCode.NotImplemented, null)]
+    [InlineData("test-import.csv", SampleCsv, HttpStatusCode.Accepted, null)]
     [InlineData(
         "test-import.txt",
         SampleCsv,
